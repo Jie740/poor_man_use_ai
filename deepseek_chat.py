@@ -7,7 +7,8 @@ DeepSeek 自动提问脚本
 3. 等待登录完成（若出现验证码/滑块/短信验证，请在弹出的 Chrome 窗口里手动完成，最长等 5 分钟）
 4. 定位输入框，输入提示词（来自配置文件）并点击发送按钮
 5. 等待 AI 回复生成结束
-6. 把提问和 AI 回复（含标题、代码块、列表等格式）写入 Markdown 文档
+6. 把提问和 AI 回复（含标题、代码块、列表等格式）写入 Markdown 文档，
+   输出路径按“模型/日期”分类：<脚本目录>/DeepSeek/YYYY-MM-DD/deepseek_reply_HHMMSS.md
 
 配置文件：同目录下的 config.ini（已被 .gitignore 忽略，不会提交到 git）
     [deepseek]
@@ -17,16 +18,30 @@ DeepSeek 自动提问脚本
 （可从 config.example.ini 复制一份改名为 config.ini）
 
 运行：python deepseek_chat.py
+    默认是持续会话模式（等价于 --turns 0）：每轮回复保存后浏览器保持打开，
+    等你触发下面的条件之一：
+    - 修改 config.ini 的 prompt 为新问题 -> 在同一会话继续提问
+    - 把 config.ini 的 prompt 改成 退出 / 结束 / exit / quit / q / stop
+      或在脚本目录创建 stop.flag 文件 -> 不再提问，关闭浏览器并结束脚本
+    - 在终端按 Ctrl+C -> 关闭浏览器并结束脚本
+单轮模式（只问一次就结束）：
+    python deepseek_chat.py --turns 1
+固定轮数模式：
+    python deepseek_chat.py --turns 2
 注意：不要用无头模式，验证码需要你在弹出的 Chrome 窗口里手动完成。
 """
+import argparse
 import configparser
 import os
 import re
+import subprocess
+import sys
 import time
 from datetime import datetime
 from html.parser import HTMLParser
 
 from selenium import webdriver
+from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -57,7 +72,10 @@ def load_config(path=CONFIG_FILE):
 
 PHONE, PASSWORD, PROMPT = load_config()
 
-# Markdown 输出文件名：None = 自动按时间命名 deepseek_reply_YYYYmmdd_HHMMSS.md
+# Markdown 输出目录：<脚本所在目录>/<模型名>/<年-月-日>/
+MODEL_NAME = "DeepSeek"                                   # 按模型分类的文件夹名
+OUTPUT_ROOT = os.path.dirname(os.path.abspath(__file__))  # 输出根目录（当前项目目录）
+# Markdown 输出文件名：None = 自动按时间命名 deepseek_reply_HHMMSS.md
 # 想固定文件名可改成 MD_FILE = "deepseek_chat.md"
 MD_FILE = None
 LOGIN_TIMEOUT = 300    # 等待手动登录的秒数
@@ -324,29 +342,262 @@ def html_to_markdown(html):
     return _render_children(builder.root).strip() + "\n"
 
 
-def save_markdown(prompt, reply_md, page_url):
+def save_markdown(prompt, reply_md, page_url, suffix="", turn=None):
     now = datetime.now()
-    filename = MD_FILE or f"deepseek_reply_{now:%Y%m%d_%H%M%S}.md"
+    out_dir = os.path.join(OUTPUT_ROOT, MODEL_NAME, f"{now:%Y-%m-%d}")
+    os.makedirs(out_dir, exist_ok=True)   # 文件夹不存在会自动创建
+    if MD_FILE:
+        root, ext = os.path.splitext(MD_FILE)
+        filename = f"{root}{suffix}{ext}"
+    else:
+        filename = f"deepseek_reply_{now:%H%M%S}{suffix}.md"
+    path = os.path.join(out_dir, filename)
     content = (
         "# DeepSeek 对话记录\n\n"
-        f"- 时间：{now:%Y-%m-%d %H:%M:%S}\n"
+        f"- 模型：{MODEL_NAME}\n"
+        + (f"- 轮次：第 {turn} 轮（同一会话）\n" if turn else "")
+        + f"- 时间：{now:%Y-%m-%d %H:%M:%S}\n"
         f"- 页面：{page_url}\n\n"
         "## 提问\n\n"
         f"{prompt}\n\n"
         "## AI 回复\n\n"
         f"{reply_md.strip()}\n"
     )
-    with open(filename, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return os.path.abspath(filename)
+    return os.path.abspath(path)
+
+
+MD_CSS = "div.ds-markdown"   # 每条 AI 回答的正文容器
+
+
+def input_and_send(driver, prompt):
+    """在当前聊天页输入 prompt 并点击发送，返回发送前已有的回答块数量。"""
+    box = WebDriverWait(driver, 15).until(EC.visibility_of_element_located((
+        By.CSS_SELECTOR, INPUT_CSS
+    )))
+    box.click()
+    # 同一会话多轮时，输入框可能残留旧文本，先清空
+    if (box.get_attribute("value") or "").strip():
+        driver.execute_script(JS_SET_VALUE, box, "")
+    box.send_keys(prompt)
+    # 校验值是否真的写入（React 受控组件偶尔需要兜底）
+    if (box.get_attribute("value") or "") != prompt:
+        driver.execute_script(JS_SET_VALUE, box, prompt)
+    print("已输入:", box.get_attribute("value"))
+    time.sleep(0.5)   # 给 React 一点时间更新按钮可用状态
+
+    # 点击发送按钮：
+    # 发送按钮不是 <button>，而是 div[role="button"]，且没有文字/aria-label，
+    # 所以按 class 定位：主色 + 填充 + 圆形按钮（页面上唯一一个）。
+    # 不要用 XPath 去找内部 <svg><path>：Chrome 的 XPath 在 HTML 文档里匹配不到 SVG 命名空间节点。
+    send_btn = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((
+        By.CSS_SELECTOR,
+        "div[role='button'].ds-button--primary.ds-button--filled.ds-button--circle"
+    )))
+    before = len(driver.find_elements(By.CSS_SELECTOR, MD_CSS))
+    send_btn.click()
+    print("已点击发送按钮")
+    return before
+
+
+def wait_reply(driver, before):
+    """等待新一轮 AI 回复生成结束，返回纯文本。"""
+
+    def current_input_value():
+        # 发送后页面会重新渲染，之前拿到的 box 可能已失效（StaleElement），所以每次重新查找
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, INPUT_CSS)
+            return els[0].get_attribute("value") if els else None
+        except Exception:
+            return None
+
+    # 先等 AI 开始回复：出现新回答块，或按钮进入“停止”状态
+    start_wait = time.time()
+    last_note = time.time()
+    started = False
+    while time.time() - start_wait < 60:
+        marks_now = driver.find_elements(By.CSS_SELECTOR, MD_CSS)
+        state = driver.execute_script(JS_BUTTON_STATE)
+        if len(marks_now) > before or state == "stop":
+            started = True
+            break
+        if time.time() - last_note >= 5:
+            print(f"[等待 AI 开始回复 {int(time.time() - start_wait)}s] 按钮状态={state} "
+                  f"输入框={current_input_value()!r}")
+            last_note = time.time()
+        time.sleep(0.5)
+    if not started:
+        raise TimeoutError(
+            "60 秒内未检测到 AI 开始回复：消息可能未发送成功，或页面弹出了验证/限流提示，请查看浏览器页面"
+        )
+    print("AI 开始回复，等待生成结束...")
+
+    last_text = ""
+    stable_since = None
+    reply_start = time.time()
+    deadline = reply_start + REPLY_TIMEOUT
+    finished = False
+    last_note = time.time()
+    while time.time() < deadline:
+        marks = driver.find_elements(By.CSS_SELECTOR, MD_CSS)
+        has_new = len(marks) > before
+        text = marks[-1].text if has_new else ""
+        state = driver.execute_script(JS_BUTTON_STATE)
+
+        if text != last_text:
+            last_text = text
+            stable_since = time.time()
+
+        # 正常结束：出现新回答内容，且按钮从“停止”变回“发送箭头”
+        if has_new and text and state == "send":
+            finished = True
+            break
+        # 兜底：识别不到按钮图标时，回答文本 8 秒不再变化就认为结束
+        if has_new and text and state is None and stable_since \
+                and time.time() - stable_since > 8:
+            finished = True
+            break
+
+        if time.time() - last_note >= 5:
+            print(f"[等待回复 {int(time.time() - reply_start)}s] 已生成 {len(text)} 字 | 按钮状态={state}")
+            last_note = time.time()
+        time.sleep(0.5)
+
+    time.sleep(1.0)   # 等最后的渲染/样式稳定
+    print("回复结束" if finished else "等待超时，将直接保存当前已生成的内容")
+    print("回复字符数:", len(last_text))
+    return last_text
+
+
+# 结束当前会话的触发条件
+STOP_WORDS = {"退出", "结束", "exit", "quit", "q", "stop"}
+STOP_FLAG = os.path.join(os.path.dirname(CONFIG_FILE), "stop.flag")
+STOP_HINT = ("修改 config.ini 的 prompt 继续提问；把 prompt 改为 退出/exit "
+             "或在脚本目录创建 stop.flag 文件可结束脚本；Ctrl+C 也可结束")
+
+
+def _read_raw_prompt():
+    """只读取 config.ini 当前的 prompt，不做非空校验；读取失败（正在保存等）返回 None。"""
+    try:
+        cfg = configparser.ConfigParser(interpolation=None)
+        if cfg.read(CONFIG_FILE, encoding="utf-8") and cfg.has_section("deepseek"):
+            return cfg["deepseek"].get("prompt", "").strip()
+    except Exception:
+        pass
+    return None
+
+
+def wait_next_action(previous_prompt, timeout):
+    """同一会话等待下一步指令。
+
+    返回 (action, value)：
+      ("ask", 新提示词) —— config.ini 的 prompt 被改成了新问题
+      ("stop", 原因)    —— 触发结束条件（停止词 / stop.flag 文件）
+    timeout=0 表示一直等待，不设上限。
+    """
+    limit = f"等待上限 {timeout} 秒" if timeout > 0 else "无时间上限，随时可结束"
+    print(f"浏览器会话保持打开。{STOP_HINT}（{limit}）...")
+    start = time.time()
+    last_note = time.time()
+    while True:
+        if os.path.exists(STOP_FLAG):
+            try:
+                os.remove(STOP_FLAG)   # 消费掉触发文件，避免下次运行一启动就被结束
+            except OSError:
+                pass
+            return "stop", f"检测到触发文件 {STOP_FLAG}"
+        raw = _read_raw_prompt()
+        if raw is not None:
+            if raw.lower() in STOP_WORDS:
+                return "stop", f"config.ini 的 prompt 是停止词：{raw}"
+            if raw and raw != previous_prompt:
+                return "ask", raw
+        elapsed = time.time() - start
+        if timeout > 0 and elapsed >= timeout:
+            raise TimeoutError(f"等待 config.ini 出现新的 prompt 超时（{timeout} 秒）")
+        if time.time() - last_note >= 15:
+            print(f"[等待下一步指令 {int(elapsed)}s] {STOP_HINT}")
+            last_note = time.time()
+        time.sleep(1)
+
+
+def safe_quit(driver):
+    """安全关闭浏览器。
+
+    Ctrl+C 期间用户可能再次按 Ctrl+C（或信号打断 quit 请求），这里吞掉中断并重试，
+    仍失败则直接结束 ChromeDriver 进程，避免抛出一长串 traceback。
+    """
+    for _ in range(2):
+        try:
+            driver.quit()
+            return
+        except KeyboardInterrupt:
+            print("\n正在关闭浏览器，请稍候（不要重复按 Ctrl+C）...")
+        except Exception as e:
+            msg = (str(e).splitlines() or [""])[0][:120]
+            print(f"driver.quit() 失败（{type(e).__name__}: {msg}），改为强制结束 ChromeDriver 进程...")
+            break
+    # 兜底：直接结束 ChromeDriver 进程（它退出时通常会一并关闭它启动的 Chrome）
+    try:
+        proc = driver.service.process
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            print("已强制结束 ChromeDriver 进程")
+    except Exception:
+        pass
 
 
 def main():
+    parser = argparse.ArgumentParser(description="DeepSeek 自动提问脚本")
+    parser.add_argument(
+        "--turns", type=int, default=0,
+        help="提问轮数；默认 0 表示持续会话（不固定轮数，修改 config.ini 的 prompt 在同一会话继续提问，"
+             "直到触发结束条件）；1 表示只问一次；N>1 表示固定问 N 轮",
+    )
+    parser.add_argument(
+        "--wait-config-timeout", type=int, default=None,
+        help="等待 config.ini 新提示词的最长秒数；0 表示一直等（默认：固定轮数时 600，--turns 0 时为 0）",
+    )
+    args = parser.parse_args()
+    turns = max(0, args.turns)   # 0 = 持续会话，不固定轮数
+    if args.wait_config_timeout is None:
+        wait_timeout = 0 if turns == 0 else 600
+    else:
+        wait_timeout = max(0, args.wait_config_timeout)
+    if PROMPT.lower() in STOP_WORDS:
+        raise ValueError(
+            f"config.ini 的 prompt 是停止词 {PROMPT!r}，请改成实际要问的问题（停止词用于会话中结束脚本）"
+        )
+
+    # 让 print 立即输出（PowerShell 等终端里才不会看起来像“卡住”）
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     options = webdriver.ChromeOptions()
-    options.add_argument("--start-maximized")   # 窗口最大化，截图更完整
-    driver = webdriver.Chrome(options=options)
+    options.add_argument("--start-maximized")   # 窗口最大化
+    # 不等图片/统计等所有子资源加载完成，DOM 就绪即可，避免个别慢资源拖到 driver.get 超时
+    options.page_load_strategy = "eager"
+    print("正在启动 Chrome...")
+    service = None
+    if os.name == "nt":
+        # Windows 下终端 Ctrl+C 会发给同一控制台的所有进程，默认连 ChromeDriver 一起杀掉，
+        # 导致随后 driver.quit() 连接被拒绝、浏览器残留。放进独立进程组后 Ctrl+C 只影响 Python。
+        service = ChromeService(popen_kw={"creation_flags": subprocess.CREATE_NEW_PROCESS_GROUP})
+    driver = webdriver.Chrome(options=options, service=service)
     try:
-        driver.get(LOGIN_URL)
+        print("Chrome 已启动，正在打开登录页...")
+        # 网络抖动时 driver.get 可能读超时（默认 120s），重试几次
+        for attempt in range(1, 4):
+            try:
+                driver.get(LOGIN_URL)
+                break
+            except Exception as e:
+                print(f"打开登录页失败（第 {attempt} 次）：{type(e).__name__}: {e}")
+                if attempt == 3:
+                    raise
+                driver.execute_script("window.stop();")
+                time.sleep(3)
 
         # ---------- 0. 密码登录 ----------
         # 登录页按钮/输入框同样不是原生表单控件：按钮是 div[role="button"]
@@ -375,95 +626,76 @@ def main():
         login_btn.click()
         print("已提交账号密码；如出现验证码/滑块，请在浏览器中手动完成")
 
-        print("等待登录成功（最多等待 5 分钟）...")
-        wait_login = WebDriverWait(driver, LOGIN_TIMEOUT, poll_frequency=1)
-
-        def logged_in(d):
-            # 已离开登录页，并且聊天输入框出现且可见
-            if "/sign_in" in d.current_url:
-                return False
-            for el in d.find_elements(By.CSS_SELECTOR, INPUT_CSS):
-                if el.is_displayed():
-                    return el
-            return False
-
-        box = wait_login.until(logged_in)
+        print(f"等待登录成功（最多等待 {LOGIN_TIMEOUT} 秒）...")
+        # 自己轮询并每 5 秒打印一次进度，便于知道卡在哪一步
+        login_start = time.time()
+        last_note = time.time()
+        logged_in = False
+        while time.time() - login_start < LOGIN_TIMEOUT:
+            if "/sign_in" not in driver.current_url:
+                for el in driver.find_elements(By.CSS_SELECTOR, INPUT_CSS):
+                    if el.is_displayed():
+                        logged_in = True
+                        break
+            if logged_in:
+                break
+            if time.time() - last_note >= 5:
+                tip = ""
+                try:
+                    tip = " ".join(driver.find_element(By.TAG_NAME, "body").text.split())[:120]
+                except Exception:
+                    pass
+                print(f"[等待登录 {int(time.time() - login_start)}s] URL={driver.current_url} | 页面提示：{tip}")
+                last_note = time.time()
+            time.sleep(1)
+        if not logged_in:
+            raise TimeoutError(
+                f"等待登录超时（{LOGIN_TIMEOUT} 秒）：请检查浏览器中是否需要手动完成验证码/滑块/短信验证"
+            )
         print("登录成功，当前页面:", driver.current_url)
         time.sleep(1.5)   # 等聊天页渲染稳定
 
-        # ---------- 1. 输入问题 ----------
-        box.click()
-        box.send_keys(PROMPT)
-        # 校验值是否真的写入（React 受控组件偶尔需要兜底）
-        if (box.get_attribute("value") or "") != PROMPT:
-            driver.execute_script(JS_SET_VALUE, box, PROMPT)
-        print("已输入:", box.get_attribute("value"))
-        time.sleep(0.5)   # 给 React 一点时间更新按钮可用状态
+        # ---------- 1~4. 提问 -> 等回复 -> 保存 Markdown（可多轮，同一浏览器会话） ----------
+        prompt = PROMPT
+        multi = turns != 1   # 固定多轮或 --turns 0 时，文件名/文档头标注轮次
+        turn = 0
+        while turns == 0 or turn < turns:
+            turn += 1
+            label = f"第 {turn}/{turns} 轮" if turns > 0 else f"第 {turn} 轮"
+            print(f"---------- {label}提问 ----------")
+            before = input_and_send(driver, prompt)
+            last_text = wait_reply(driver, before)
 
-        # ---------- 2. 点击发送按钮 ----------
-        # 注意：发送按钮不是 <button>，而是 div[role="button"]，且没有文字/aria-label，
-        # 所以按 class 定位：主色 + 填充 + 圆形按钮（页面上唯一一个）。
-        # 不要用 XPath 去找内部 <svg><path>：Chrome 的 XPath 在 HTML 文档里匹配不到 SVG 命名空间节点。
-        send_btn = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((
-            By.CSS_SELECTOR,
-            "div[role='button'].ds-button--primary.ds-button--filled.ds-button--circle"
-        )))
-        send_btn.click()
-        print("已点击发送按钮")
+            marks = driver.find_elements(By.CSS_SELECTOR, MD_CSS)
+            reply_md = ""
+            if marks:
+                reply_md = html_to_markdown(marks[-1].get_attribute("innerHTML"))
+            if not reply_md.strip():
+                reply_md = last_text
+            suffix = f"_turn{turn}" if multi else ""
+            md_path = save_markdown(
+                prompt, reply_md, driver.current_url,
+                suffix=suffix, turn=turn if multi else None,
+            )
+            print("Markdown 已保存:", md_path)
 
-        # ---------- 3. 等待 AI 回复结束 ----------
-        md_css = "div.ds-markdown"   # 每条 AI 回答的正文容器
-        before = len(driver.find_elements(By.CSS_SELECTOR, md_css))
-
-        # 先等 AI 开始回复：出现新回答块，或按钮进入“停止”状态
-        WebDriverWait(driver, 60).until(lambda d: (
-            len(d.find_elements(By.CSS_SELECTOR, md_css)) > before
-            or d.execute_script(JS_BUTTON_STATE) == "stop"
-        ))
-        print("AI 开始回复，等待生成结束...")
-
-        last_text = ""
-        stable_since = None
-        deadline = time.time() + REPLY_TIMEOUT
-        finished = False
-        while time.time() < deadline:
-            marks = driver.find_elements(By.CSS_SELECTOR, md_css)
-            has_new = len(marks) > before
-            text = marks[-1].text if has_new else ""
-            state = driver.execute_script(JS_BUTTON_STATE)
-
-            if text != last_text:
-                last_text = text
-                stable_since = time.time()
-
-            # 正常结束：出现新回答内容，且按钮从“停止”变回“发送箭头”
-            if has_new and text and state == "send":
-                finished = True
+            # 固定轮数且已到最后一轮 -> 正常结束；否则等待下一轮指令或结束条件
+            if turns > 0 and turn >= turns:
                 break
-            # 兜底：识别不到按钮图标时，回答文本 8 秒不再变化就认为结束
-            if has_new and text and state is None and stable_since \
-                    and time.time() - stable_since > 8:
-                finished = True
+            action, value = wait_next_action(prompt, wait_timeout)
+            if action == "stop":
+                print(f"触发结束条件（{value}），不再继续提问，正在关闭浏览器...")
                 break
-
-            time.sleep(0.5)
-
-        time.sleep(1.0)   # 等最后的渲染/样式稳定
-        print("回复结束" if finished else "等待超时，将直接保存当前已生成的内容")
-        print("回复字符数:", len(last_text))
-
-        # ---------- 4. 保存 Markdown 文档 ----------
-        marks = driver.find_elements(By.CSS_SELECTOR, md_css)
-        reply_md = ""
-        if marks:
-            reply_md = html_to_markdown(marks[-1].get_attribute("innerHTML"))
-        if not reply_md.strip():
-            reply_md = last_text
-        md_path = save_markdown(PROMPT, reply_md, driver.current_url)
-        print("Markdown 已保存:", md_path)
+            prompt = value
+            print("检测到新的提示词，在同一会话中继续提问:", prompt)
+    except KeyboardInterrupt:
+        print("\n检测到 Ctrl+C，不再继续提问，正在关闭浏览器...")
     finally:
-        driver.quit()
+        safe_quit(driver)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n已中断，脚本结束")

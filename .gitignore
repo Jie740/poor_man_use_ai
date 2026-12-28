@@ -1,6 +1,11 @@
 # 本地敏感配置（手机号、密码、提示词等），不要提交
 config.ini
+DeepSeek
 
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 结束会话的触发文件（运行时手动创建）
+stop.flag
+run_multi.log
